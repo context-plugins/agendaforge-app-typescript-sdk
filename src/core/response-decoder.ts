@@ -1,4 +1,4 @@
-import type { Entry } from "./validation/schema.js";
+import type { Entry, JsonValue } from "./validation/schema.js";
 import type { HttpMethod, RawClientOptions } from "./api-request.js";
 import type { BinaryContent, BinaryErrorContent } from "./binary.js";
 import { readBinary, readBinaryError } from "./binary.js";
@@ -45,9 +45,16 @@ export type EventStreamJsonResponseDecoder<T> = {
   readonly sentinel?: string | undefined;
 };
 
+export type EventStreamJsonItemResponseDecoder<T> = {
+  readonly kind: "eventStreamJsonItem";
+  readonly itemSchema: Entry<T>;
+  readonly sentinel?: string | undefined;
+};
+
 export type EventStreamResponseDecoder<T> =
   | EventStreamTextResponseDecoder<T>
-  | EventStreamJsonResponseDecoder<T>;
+  | EventStreamJsonResponseDecoder<T>
+  | EventStreamJsonItemResponseDecoder<T>;
 
 export type ResponseDecoder<T> =
   | JsonResponseDecoder<T>
@@ -158,6 +165,16 @@ export class ResponseReader {
           this.#eventStreamOptions,
           abort,
         ) as T;
+      case "eventStreamJsonItem":
+        return readEventStreamJsonItem(
+          decoder,
+          response,
+          method,
+          uri,
+          signal,
+          this.#eventStreamOptions,
+          abort,
+        ) as T;
       default: {
         await response.body?.cancel().catch(() => {});
         return unknownDecoderKind(decoder);
@@ -243,7 +260,7 @@ async function decodeText<T>(
       headers: response.headers,
     });
   }
-  return decodeTextValue(decoder.schema, text, "Response body", response, method, uri);
+  return decodeWireValue(decoder.schema, text, "Response body", response, method, uri);
 }
 
 function decodeJsonText<T>(
@@ -254,9 +271,25 @@ function decodeJsonText<T>(
   method: HttpMethod,
   uri: string,
 ): T {
-  let parsed: unknown;
+  return decodeWireValue(
+    schema,
+    parseJsonText(text, subject, response, method, uri),
+    subject,
+    response,
+    method,
+    uri,
+  );
+}
+
+function parseJsonText(
+  text: string,
+  subject: string,
+  response: Response,
+  method: HttpMethod,
+  uri: string,
+): JsonValue {
   try {
-    parsed = JSON.parse(text);
+    return JSON.parse(text);
   } catch (err) {
     throw new DecodeError(`${method} ${uri} failed: ${subject} could not be parsed as JSON.`, {
       cause: err,
@@ -266,30 +299,18 @@ function decodeJsonText<T>(
       headers: response.headers,
     });
   }
-  try {
-    return decodeEntry(schema, parsed);
-  } catch (err) {
-    if (!(err instanceof SchemaError)) throw err;
-    throw new DecodeError(`${method} ${uri} failed: ${subject} could not be decoded.`, {
-      cause: err,
-      method,
-      uri,
-      status: response.status,
-      headers: response.headers,
-    });
-  }
 }
 
-function decodeTextValue<T>(
+function decodeWireValue<T>(
   schema: Entry<T>,
-  text: string,
+  value: unknown,
   subject: string,
   response: Response,
   method: HttpMethod,
   uri: string,
 ): T {
   try {
-    return decodeEntry(schema, text);
+    return decodeEntry(schema, value);
   } catch (err) {
     if (!(err instanceof SchemaError)) throw err;
     throw new DecodeError(`${method} ${uri} failed: ${subject} could not be decoded.`, {
@@ -354,8 +375,8 @@ export function readEventStreamJson<T>(
 ): EventStream<T> {
   const reader = new EventStreamReader(response, method, uri, signal, options, abort, decoder.sentinel);
   const events = (async function* (): AsyncGenerator<T, undefined, undefined> {
-    for await (const data of reader.frames()) {
-      yield decodeJsonText(decoder.dataSchema, data, "Event data", response, method, uri);
+    for await (const frame of reader.frames()) {
+      yield decodeJsonText(decoder.dataSchema, frame.data, "Event data", response, method, uri);
     }
     return undefined;
   })();
@@ -374,8 +395,29 @@ export function readEventStreamText<T>(
 ): EventStream<T> {
   const reader = new EventStreamReader(response, method, uri, signal, options, abort, decoder.sentinel);
   const events = (async function* (): AsyncGenerator<T, undefined, undefined> {
-    for await (const data of reader.frames()) {
-      yield decodeTextValue(decoder.dataSchema, data, "Event data", response, method, uri);
+    for await (const frame of reader.frames()) {
+      yield decodeWireValue(decoder.dataSchema, frame.data, "Event data", response, method, uri);
+    }
+    return undefined;
+  })();
+
+  return new EventStream(reader.close, events);
+}
+
+export function readEventStreamJsonItem<T>(
+  decoder: EventStreamJsonItemResponseDecoder<T>,
+  response: Response,
+  method: HttpMethod,
+  uri: string,
+  signal: AbortSignal,
+  options: ResolvedEventStreamOptions,
+  abort: () => void,
+): EventStream<T> {
+  const reader = new EventStreamReader(response, method, uri, signal, options, abort, decoder.sentinel);
+  const events = (async function* (): AsyncGenerator<T, undefined, undefined> {
+    for await (const frame of reader.frames()) {
+      const data = frame.data === "" ? null : parseJsonText(frame.data, "Event data", response, method, uri);
+      yield decodeWireValue(decoder.itemSchema, { event: frame.event, data }, "Event", response, method, uri);
     }
     return undefined;
   })();

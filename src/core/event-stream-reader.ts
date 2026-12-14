@@ -8,6 +8,13 @@ const LINE_FEED_CODE = 0x0a;
 const SPACE_CODE = 0x20;
 const BYTE_ORDER_MARK_CODE = 0xfeff;
 const DATA_FIELD = "data";
+const EVENT_FIELD = "event";
+const DEFAULT_EVENT = "message";
+
+export type EventStreamFrame = {
+  readonly event: string;
+  readonly data: string;
+};
 
 type Failure = { readonly error: unknown };
 
@@ -47,17 +54,17 @@ export class EventStreamReader {
 
   readonly close = (): Promise<void> => this.#release(undefined);
 
-  async *frames(): AsyncGenerator<string, undefined, undefined> {
+  async *frames(): AsyncGenerator<EventStreamFrame, undefined, undefined> {
     try {
       this.#watchSignal();
       for (;;) {
         if (this.#halted()) return undefined;
         const bytes = await this.#readChunk();
         if (bytes === undefined) return undefined;
-        for (const data of this.#parser.parse(bytes)) {
+        for (const frame of this.#parser.parse(bytes)) {
           if (this.#halted()) return undefined;
-          if (data === this.#sentinel) return undefined;
-          yield data;
+          if (frame.data === this.#sentinel) return undefined;
+          yield frame;
         }
       }
     } finally {
@@ -201,12 +208,13 @@ class EventStreamParser {
   #started = false;
   #rest = "";
 
-  parse(bytes: Uint8Array): readonly string[] {
+  parse(bytes: Uint8Array): readonly EventStreamFrame[] {
     const chunk = this.#decode(bytes);
     const text = this.#rest === "" ? chunk : this.#rest + chunk;
-    const frames: string[] = [];
+    const frames: EventStreamFrame[] = [];
     let blockStart = 0;
     let data = "";
+    let event = DEFAULT_EVENT;
     let position = 0;
     let lineFeed = text.indexOf(LINE_FEED);
     let carriageReturn = text.indexOf(CARRIAGE_RETURN);
@@ -217,12 +225,14 @@ class EventStreamParser {
       position = end + 1;
       if (end === carriageReturn && text.charCodeAt(position) === LINE_FEED_CODE) position += 1;
       if (line === "") {
-        if (data !== "") frames.push(data.slice(0, -1));
+        if (data !== "") frames.push({ event, data: data.slice(0, -1) });
         data = "";
+        event = DEFAULT_EVENT;
         blockStart = position;
       } else {
-        const value = this.#dataOf(line);
+        const value = this.#valueOf(DATA_FIELD, line);
         if (value !== undefined) data += value + LINE_FEED;
+        else event = this.#eventOf(line) ?? event;
       }
       if (lineFeed !== -1 && lineFeed < position) lineFeed = text.indexOf(LINE_FEED, position);
       if (carriageReturn !== -1 && carriageReturn < position)
@@ -232,10 +242,15 @@ class EventStreamParser {
     return frames;
   }
 
-  #dataOf(line: string): string | undefined {
+  #eventOf(line: string): string | undefined {
+    const value = this.#valueOf(EVENT_FIELD, line);
+    return value === "" ? DEFAULT_EVENT : value;
+  }
+
+  #valueOf(field: string, line: string): string | undefined {
     const colon = line.indexOf(":");
-    if (colon === -1) return line === DATA_FIELD ? "" : undefined;
-    if (colon !== DATA_FIELD.length || !line.startsWith(DATA_FIELD)) return undefined;
+    if (colon === -1) return line === field ? "" : undefined;
+    if (colon !== field.length || !line.startsWith(field)) return undefined;
     return line.slice(line.charCodeAt(colon + 1) === SPACE_CODE ? colon + 2 : colon + 1);
   }
 
